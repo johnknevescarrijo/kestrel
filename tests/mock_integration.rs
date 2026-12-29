@@ -5,7 +5,7 @@ use kestrel_core::traits::{Backend, CompletionOptions, MockBackend};
 #[tokio::test]
 async fn test_mock_backend_integration_flow() {
     let mock = MockBackend::new("The capital of France is Paris.");
-    let options = CompletionOptions { max_tokens: 32 };
+    let options = CompletionOptions::default().with_max_tokens(32);
 
     let response = mock
         .complete_with_options("What is the capital of France?", &options)

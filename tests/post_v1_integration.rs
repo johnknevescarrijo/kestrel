@@ -414,7 +414,7 @@ async fn test_mlx_backend_prefix_reuse_and_embeddings() {
 
     // 1. Session execution and prefix reuse
     let mut session = Session::new(SessionId::from("mlx-sess-1"), "model.mlx");
-    let opts = CompletionOptions { max_tokens: 32 };
+    let opts = CompletionOptions::default().with_max_tokens(32);
 
     let res1 = backend
         .complete_session(&mut session, "System: Assistant\nUser: Hello", &opts)
