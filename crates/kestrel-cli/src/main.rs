@@ -151,6 +151,7 @@ async fn main() -> Result<()> {
 
             let options = CompletionOptions {
                 max_tokens: args.max_tokens,
+                ..Default::default()
             };
 
             if let Some(session_id) = args.session {

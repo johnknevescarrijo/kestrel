@@ -7,15 +7,115 @@ pub use crate::mock::MockBackend;
 use crate::session::{Session, SessionId, SessionMetadata, SessionSnapshot};
 
 /// Options for text completion requests.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CompletionOptions {
     /// Maximum number of tokens to predict.
     pub max_tokens: usize,
+    /// Sampling temperature; `None` uses the backend default.
+    pub temperature: Option<f32>,
+    /// Nucleus sampling cumulative probability threshold.
+    pub top_p: Option<f32>,
+    /// Top-K sampling cutoff.
+    pub top_k: Option<i32>,
+    /// Min-P sampling threshold relative to the most likely token.
+    pub min_p: Option<f32>,
+    /// Repetition penalty factor.
+    pub repeat_penalty: Option<f32>,
+    /// OpenAI-style frequency penalty.
+    pub frequency_penalty: Option<f32>,
+    /// OpenAI-style presence penalty.
+    pub presence_penalty: Option<f32>,
+    /// Optional deterministic RNG seed.
+    pub seed: Option<u32>,
+    /// Stop sequences that halt generation when matched.
+    pub stop: Vec<String>,
+    /// Optional GBNF grammar for constrained decoding.
+    pub grammar: Option<String>,
 }
 
 impl Default for CompletionOptions {
     fn default() -> Self {
-        Self { max_tokens: 128 }
+        Self {
+            max_tokens: 128,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            min_p: None,
+            repeat_penalty: None,
+            frequency_penalty: None,
+            presence_penalty: None,
+            seed: None,
+            stop: Vec::new(),
+            grammar: None,
+        }
+    }
+}
+
+impl CompletionOptions {
+    /// Sets the maximum number of tokens to predict.
+    pub fn with_max_tokens(mut self, max_tokens: usize) -> Self {
+        self.max_tokens = max_tokens;
+        self
+    }
+
+    /// Sets the sampling temperature.
+    pub fn with_temperature(mut self, temperature: f32) -> Self {
+        self.temperature = Some(temperature);
+        self
+    }
+
+    /// Sets the nucleus sampling (`top_p`) threshold.
+    pub fn with_top_p(mut self, top_p: f32) -> Self {
+        self.top_p = Some(top_p);
+        self
+    }
+
+    /// Sets the `top_k` sampling cutoff.
+    pub fn with_top_k(mut self, top_k: i32) -> Self {
+        self.top_k = Some(top_k);
+        self
+    }
+
+    /// Sets the `min_p` sampling threshold.
+    pub fn with_min_p(mut self, min_p: f32) -> Self {
+        self.min_p = Some(min_p);
+        self
+    }
+
+    /// Sets the repetition penalty factor.
+    pub fn with_repeat_penalty(mut self, repeat_penalty: f32) -> Self {
+        self.repeat_penalty = Some(repeat_penalty);
+        self
+    }
+
+    /// Sets the frequency penalty.
+    pub fn with_frequency_penalty(mut self, frequency_penalty: f32) -> Self {
+        self.frequency_penalty = Some(frequency_penalty);
+        self
+    }
+
+    /// Sets the presence penalty.
+    pub fn with_presence_penalty(mut self, presence_penalty: f32) -> Self {
+        self.presence_penalty = Some(presence_penalty);
+        self
+    }
+
+    /// Sets the deterministic RNG seed.
+    pub fn with_seed(mut self, seed: u32) -> Self {
+        self.seed = Some(seed);
+        self
+    }
+
+    /// Sets the stop sequences.
+    pub fn with_stop(mut self, stop: Vec<String>) -> Self {
+        self.stop = stop;
+        self
+    }
+
+    /// Sets the optional GBNF grammar for constrained decoding.
+    pub fn with_grammar(mut self, grammar: impl Into<String>) -> Self {
+        self.grammar = Some(grammar.into());
+        self
     }
 }
 
@@ -181,5 +281,46 @@ mod tests {
 
         let res2 = compute_deterministic_embedding("hello world", 64);
         assert_eq!(res1.embedding, res2.embedding);
+    }
+
+    #[test]
+    fn test_completion_options_defaults_and_builders() {
+        let default_opts = CompletionOptions::default();
+        assert_eq!(default_opts.max_tokens, 128);
+        assert_eq!(default_opts.temperature, None);
+        assert_eq!(default_opts.top_p, None);
+        assert_eq!(default_opts.top_k, None);
+        assert_eq!(default_opts.min_p, None);
+        assert_eq!(default_opts.repeat_penalty, None);
+        assert_eq!(default_opts.frequency_penalty, None);
+        assert_eq!(default_opts.presence_penalty, None);
+        assert_eq!(default_opts.seed, None);
+        assert!(default_opts.stop.is_empty());
+        assert_eq!(default_opts.grammar, None);
+
+        let built = CompletionOptions::default()
+            .with_max_tokens(256)
+            .with_temperature(0.7)
+            .with_top_p(0.9)
+            .with_top_k(40)
+            .with_min_p(0.05)
+            .with_repeat_penalty(1.1)
+            .with_frequency_penalty(0.2)
+            .with_presence_penalty(0.3)
+            .with_seed(42)
+            .with_stop(vec!["</s>".to_string(), "STOP".to_string()])
+            .with_grammar("root ::= \"ok\"");
+
+        assert_eq!(built.max_tokens, 256);
+        assert_eq!(built.temperature, Some(0.7));
+        assert_eq!(built.top_p, Some(0.9));
+        assert_eq!(built.top_k, Some(40));
+        assert_eq!(built.min_p, Some(0.05));
+        assert_eq!(built.repeat_penalty, Some(1.1));
+        assert_eq!(built.frequency_penalty, Some(0.2));
+        assert_eq!(built.presence_penalty, Some(0.3));
+        assert_eq!(built.seed, Some(42));
+        assert_eq!(built.stop, vec!["</s>", "STOP"]);
+        assert_eq!(built.grammar.as_deref(), Some("root ::= \"ok\""));
     }
 }

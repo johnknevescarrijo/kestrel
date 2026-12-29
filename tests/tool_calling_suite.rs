@@ -273,7 +273,7 @@ async fn test_10_retry_recovers_from_unclosed_tool_call_tag() {
             &manager,
             &SessionId::new("retry-sess-10"),
             "Calculate 10",
-            &CompletionOptions { max_tokens: 64 },
+            &CompletionOptions::default().with_max_tokens(64),
             &tools,
             false,
         )
@@ -305,7 +305,7 @@ async fn test_11_retry_recovers_from_truncated_raw_json() {
             &manager,
             &SessionId::new("retry-sess-11"),
             "prompt",
-            &CompletionOptions { max_tokens: 64 },
+            &CompletionOptions::default().with_max_tokens(64),
             &tools,
             false,
         )
@@ -337,7 +337,7 @@ async fn test_12_retry_recovers_from_invalid_argument_type() {
             &manager,
             &SessionId::new("retry-sess-12"),
             "prompt",
-            &CompletionOptions { max_tokens: 64 },
+            &CompletionOptions::default().with_max_tokens(64),
             &tools,
             false,
         )
@@ -369,7 +369,7 @@ async fn test_13_retry_recovers_from_missing_required_property() {
             &manager,
             &SessionId::new("retry-sess-13"),
             "prompt",
-            &CompletionOptions { max_tokens: 64 },
+            &CompletionOptions::default().with_max_tokens(64),
             &tools,
             false,
         )
@@ -402,7 +402,7 @@ async fn test_14_retry_recovers_from_unknown_tool() {
             &manager,
             &SessionId::new("retry-sess-14"),
             "prompt",
-            &CompletionOptions { max_tokens: 64 },
+            &CompletionOptions::default().with_max_tokens(64),
             &tools,
             false,
         )
@@ -434,7 +434,7 @@ async fn test_15_retry_recovers_from_enum_violation() {
             &manager,
             &SessionId::new("retry-sess-15"),
             "prompt",
-            &CompletionOptions { max_tokens: 64 },
+            &CompletionOptions::default().with_max_tokens(64),
             &tools,
             false,
         )
@@ -477,7 +477,7 @@ async fn test_16_retry_recovers_from_number_bounds_violation() {
             &manager,
             &SessionId::new("retry-sess-16"),
             "prompt",
-            &CompletionOptions { max_tokens: 64 },
+            &CompletionOptions::default().with_max_tokens(64),
             &[bounds_tool],
             false,
         )
@@ -522,7 +522,7 @@ async fn test_17_retry_recovers_from_string_length_violation() {
             &manager,
             &SessionId::new("retry-sess-17"),
             "prompt",
-            &CompletionOptions { max_tokens: 64 },
+            &CompletionOptions::default().with_max_tokens(64),
             &[str_tool],
             false,
         )
@@ -571,7 +571,7 @@ async fn test_18_retry_recovers_from_nested_object_schema_violation() {
             &manager,
             &SessionId::new("retry-sess-18"),
             "prompt",
-            &CompletionOptions { max_tokens: 64 },
+            &CompletionOptions::default().with_max_tokens(64),
             &[nested_tool],
             false,
         )
@@ -617,7 +617,7 @@ async fn test_19_retry_recovers_from_array_items_schema_violation() {
             &manager,
             &SessionId::new("retry-sess-19"),
             "prompt",
-            &CompletionOptions { max_tokens: 64 },
+            &CompletionOptions::default().with_max_tokens(64),
             &[array_tool],
             false,
         )
@@ -653,7 +653,7 @@ async fn test_20_multiple_consecutive_retries_recovers() {
             &manager,
             &SessionId::new("retry-sess-20"),
             "prompt",
-            &CompletionOptions { max_tokens: 64 },
+            &CompletionOptions::default().with_max_tokens(64),
             &tools,
             false,
         )
@@ -684,7 +684,7 @@ async fn test_21_exhausted_retries_returns_max_retries_exceeded() {
             &manager,
             &SessionId::new("retry-sess-21"),
             "prompt",
-            &CompletionOptions { max_tokens: 64 },
+            &CompletionOptions::default().with_max_tokens(64),
             &tools,
             false,
         )
@@ -717,7 +717,7 @@ async fn test_22_required_tool_choice_rejects_plain_text() {
             &manager,
             &SessionId::new("retry-sess-22"),
             "prompt",
-            &CompletionOptions { max_tokens: 64 },
+            &CompletionOptions::default().with_max_tokens(64),
             &tools,
             true, // require_tool = true!
         )
@@ -749,7 +749,7 @@ async fn test_23_token_usage_accumulates_across_retries() {
             &manager,
             &SessionId::new("retry-sess-23"),
             "Calculate 1",
-            &CompletionOptions { max_tokens: 64 },
+            &CompletionOptions::default().with_max_tokens(64),
             &tools,
             false,
         )

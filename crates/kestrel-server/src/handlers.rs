@@ -163,6 +163,7 @@ pub async fn chat_completions<B: Backend + 'static, S: SessionStore + 'static>(
     let prompt = format_chatml_prompt(&req.messages);
     let options = CompletionOptions {
         max_tokens: req.max_tokens.unwrap_or(512),
+        ..Default::default()
     };
     let requested_model = if req.model.trim().is_empty() || req.model == "default" {
         state.model_id.clone()

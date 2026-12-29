@@ -51,7 +51,7 @@ async fn test_qwen_e2e_completion() {
         )
     });
 
-    let options = CompletionOptions { max_tokens: 32 };
+    let options = CompletionOptions::default().with_max_tokens(32);
     let prompt = "User: Say hello in one short sentence.\nAssistant:";
 
     let completion = backend
@@ -84,7 +84,7 @@ async fn test_qwen_e2e_session_prefill_reduction() {
     let manager = SessionManager::new(Arc::new(backend), store.clone(), 4, "qwen2.5-0.5b");
 
     let session_id = SessionId::from("e2e-persistent-sess-1");
-    let options = CompletionOptions { max_tokens: 32 };
+    let options = CompletionOptions::default().with_max_tokens(32);
 
     // Turn 1: Long prompt establishing agent context
     let prompt_1 = "User: You are an autonomous coding agent. Our target project is named Kestrel, written in Rust, aiming to provide persistent KV cache sessions for local LLM inference on consumer workstations. Please acknowledge.\nAssistant:";
@@ -171,7 +171,7 @@ async fn test_qwen_e2e_tool_calling() {
     );
 
     let session_id = SessionId::from("e2e-tool-calling-sess");
-    let options = CompletionOptions { max_tokens: 32 };
+    let options = CompletionOptions::default().with_max_tokens(32);
 
     // 1. Direct session completion to verify raw inference
     let raw_res = manager
