@@ -14,8 +14,9 @@ use kestrel_core::traits::{
     EmbeddingResult,
 };
 
-use crate::backend::{collect_stop_sequences, trim_at_stop, LlamaBackend};
+use crate::backend::LlamaBackend;
 use crate::error::LlamaError;
+use crate::sampler::{collect_stop_sequences, trim_at_stop};
 
 /// Session handle stored in `session.backend_handle` representing unified memory KV state.
 #[derive(Debug, Clone)]
