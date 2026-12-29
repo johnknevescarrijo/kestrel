@@ -11,7 +11,9 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use kestrel_core::traits::{Backend, CompletionOptions};
 use kestrel_core::{FileSessionStore, ModelRouter, SessionId, SessionManager, TierPolicy};
-use kestrel_llama::{EngineBackend, KvCacheType, LlamaBackend, LlamaConfig, MlxBackend};
+use kestrel_llama::{
+    EngineBackend, FlashAttentionPolicy, KvCacheType, LlamaBackend, LlamaConfig, MlxBackend,
+};
 use kestrel_server::prompt::ChatTemplate;
 use kestrel_server::{build_router, AppState};
 use tracing::{info, warn};
@@ -74,6 +76,10 @@ struct EngineArgs {
     /// Quantization format for the V cache (e.g. f32, f16, q8_0, q4_0)
     #[arg(long)]
     cache_type_v: Option<String>,
+
+    /// Flash Attention policy (`auto`, `on`, or `off`)
+    #[arg(long, value_name = "auto|on|off")]
+    flash_attn: Option<String>,
 }
 
 impl EngineArgs {
@@ -90,6 +96,12 @@ impl EngineArgs {
             .map(KvCacheType::from_str)
             .transpose()
             .map_err(|err| anyhow::anyhow!("invalid --cache-type-v value: {err}"))?;
+        let flash_attention = self
+            .flash_attn
+            .as_deref()
+            .map(FlashAttentionPolicy::from_str)
+            .transpose()
+            .map_err(|err| anyhow::anyhow!("invalid --flash-attn value: {err}"))?;
 
         Ok(LlamaConfig {
             n_ctx: self.ctx_size,
@@ -98,6 +110,7 @@ impl EngineArgs {
             n_threads_batch: self.threads,
             cache_type_k,
             cache_type_v,
+            flash_attention,
             ..Default::default()
         })
     }
@@ -389,4 +402,126 @@ async fn shutdown_signal() {
         .await
         .expect("failed to install CTRL+C signal handler");
     info!("Shutdown signal received, shutting down gracefully...");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_serve_engine_flags() {
+        let cli = Cli::try_parse_from([
+            "kestrel",
+            "serve",
+            "--flash-attn",
+            "on",
+            "--ctx-size",
+            "4096",
+            "--gpu-layers",
+            "32",
+            "--threads",
+            "8",
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q4_0",
+        ])
+        .expect("serve CLI args should parse");
+
+        match cli.command {
+            Commands::Serve(args) => {
+                let cfg = args.engine.to_llama_config().expect("valid llama config");
+                assert_eq!(cfg.flash_attention, Some(FlashAttentionPolicy::Enabled));
+                assert_eq!(cfg.n_ctx, Some(4096));
+                assert_eq!(cfg.n_gpu_layers, Some(32));
+                assert_eq!(cfg.n_threads, Some(8));
+                assert_eq!(cfg.n_threads_batch, Some(8));
+                assert_eq!(cfg.cache_type_k, Some(KvCacheType::Q8_0));
+                assert_eq!(cfg.cache_type_v, Some(KvCacheType::Q4_0));
+            }
+            Commands::Complete(_) => panic!("expected serve subcommand"),
+        }
+    }
+
+    #[test]
+    fn test_parse_complete_engine_and_sampling_flags() {
+        let cli = Cli::try_parse_from([
+            "kestrel",
+            "complete",
+            "Hello, world!",
+            "--flash-attn",
+            "on",
+            "--ctx-size",
+            "4096",
+            "--gpu-layers",
+            "32",
+            "--threads",
+            "8",
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q4_0",
+            "--temperature",
+            "0.2",
+            "--top-p",
+            "0.9",
+            "--seed",
+            "42",
+        ])
+        .expect("complete CLI args should parse");
+
+        match cli.command {
+            Commands::Complete(args) => {
+                assert_eq!(args.prompt, "Hello, world!");
+                assert_eq!(args.temperature, Some(0.2));
+                assert_eq!(args.top_p, Some(0.9));
+                assert_eq!(args.seed, Some(42));
+
+                let cfg = args.engine.to_llama_config().expect("valid llama config");
+                assert_eq!(cfg.flash_attention, Some(FlashAttentionPolicy::Enabled));
+                assert_eq!(cfg.n_ctx, Some(4096));
+                assert_eq!(cfg.n_gpu_layers, Some(32));
+                assert_eq!(cfg.n_threads, Some(8));
+                assert_eq!(cfg.n_threads_batch, Some(8));
+                assert_eq!(cfg.cache_type_k, Some(KvCacheType::Q8_0));
+                assert_eq!(cfg.cache_type_v, Some(KvCacheType::Q4_0));
+            }
+            Commands::Serve(_) => panic!("expected complete subcommand"),
+        }
+    }
+
+    #[test]
+    fn test_invalid_flash_attn_and_cache_type_k_errors() {
+        let invalid_flash = EngineArgs {
+            ctx_size: None,
+            gpu_layers: None,
+            threads: None,
+            cache_type_k: None,
+            cache_type_v: None,
+            flash_attn: Some("invalid".to_string()),
+        };
+        let err = invalid_flash
+            .to_llama_config()
+            .expect_err("invalid --flash-attn should fail");
+        assert!(
+            err.to_string().contains("invalid --flash-attn value"),
+            "unexpected error: {err}"
+        );
+
+        let invalid_cache_k = EngineArgs {
+            ctx_size: None,
+            gpu_layers: None,
+            threads: None,
+            cache_type_k: Some("int2".to_string()),
+            cache_type_v: None,
+            flash_attn: None,
+        };
+        let err = invalid_cache_k
+            .to_llama_config()
+            .expect_err("invalid --cache-type-k should fail");
+        assert!(
+            err.to_string().contains("invalid --cache-type-k value"),
+            "unexpected error: {err}"
+        );
+    }
 }
