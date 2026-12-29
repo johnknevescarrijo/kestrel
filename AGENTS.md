@@ -139,7 +139,7 @@ HTTP response (SSE ou JSON)
 | Erros (bin) | `anyhow` | aplicação permite contexto |
 | Logs/traces | `tracing` + `tracing-subscriber` | structured, spans |
 | CLI | `clap` (derive) | padrão |
-| Backend LLM | `llama-cpp-rs` (crate `llama_cpp`) | bindings maduros, GGUF |
+| Backend LLM | `llama-cpp-2` | bindings modernos para llama.cpp com KV state snapshots, Flash Attention e multi-sequence batching |
 | JSON Schema | `jsonschema` crate | validação de tool calls |
 | Storage cold | `sled` ou arquivos + `bincode` | simples, local |
 | Testes | `cargo test`, `insta` (snapshots) | padrão |
