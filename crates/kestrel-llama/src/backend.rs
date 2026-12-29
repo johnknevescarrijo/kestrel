@@ -2,7 +2,6 @@
 
 use std::any::Any;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -10,24 +9,19 @@ use kestrel_core::session::Session;
 use kestrel_core::traits::{
     Backend, BatchItem, CompletionOptions, CompletionResult, EmbeddingResult,
 };
-use llama_cpp::grammar::LlamaGrammar;
-use llama_cpp::standard_sampler::{SamplerStage, StandardSampler};
-use llama_cpp::{EmbeddingsParams, LlamaModel, LlamaSession};
+use llama_cpp_2::llama_batch::LlamaBatch;
+use llama_cpp_2::model::LlamaModel;
+use llama_cpp_2::token::LlamaToken;
 use tracing::{debug, info, warn};
 
+use crate::batch_exec::{execute_batch_completion, PromptMode};
 use crate::config::LlamaConfig;
 use crate::error::LlamaError;
 use crate::gguf::{read_gguf_metadata, GgufMetadata};
-use crate::restore::create_restored_session;
-
-/// Default EOS / chat-turn stop sequences applied across common model templates.
-pub(crate) const DEFAULT_STOP_SEQUENCES: &[&str] = &[
-    "<|im_end|>",
-    "<|endoftext|>",
-    "<|eot_id|>",
-    "</s>",
-    "<end_of_turn>",
-];
+use crate::kv_snapshot::encode_kv_snapshot;
+use crate::owned_context::{global_llama_backend, LlamaBackendSession, OwnedLlamaContext};
+use crate::restore::{create_restored_context, decode_tokens_in_batches, shared_prefix_len};
+use crate::sampler::{build_sampler, check_stop_buffer, collect_stop_sequences, StopCheck};
 
 /// Chat template start markers that indicate a full formatted prompt rather than a delta.
 const FULL_CHAT_PROMPT_PREFIXES: &[&str] = &[
@@ -37,15 +31,6 @@ const FULL_CHAT_PROMPT_PREFIXES: &[&str] = &[
     "<bos>",
     "<start_of_turn>",
 ];
-
-/// Internal wrapper around a live `LlamaSession` stored inside a `Session` hot handle.
-struct LlamaBackendSession(std::sync::Mutex<LlamaSession>);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PromptMode {
-    FullReplace,
-    Delta,
-}
 
 struct SessionTaskInput {
     handle: Arc<LlamaBackendSession>,
@@ -59,28 +44,11 @@ struct SessionTaskOutput {
     prefill_tokens: usize,
     generated_tokens: usize,
     all_tokens: Vec<u32>,
+    kv_snapshot: Vec<u8>,
     kv_size: usize,
 }
 
-/// Validates that a GBNF grammar string parses cleanly with `llama.cpp`.
-pub fn validate_gbnf_grammar(grammar: &str) -> Result<(), LlamaError> {
-    LlamaGrammar::from_str(grammar)
-        .map(|_| ())
-        .map_err(|err| LlamaError::Completion {
-            reason: format!("invalid GBNF grammar: {err}"),
-        })
-}
-
-/// Result of checking a generated output buffer against stop sequences.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StopCheck {
-    /// A stop sequence was matched starting at the given byte index in `output`.
-    Matched(usize),
-    /// No stop sequence matched yet; bytes up to `safe_end` cannot start any stop sequence.
-    Continue { safe_end: usize },
-}
-
-/// An LLM backend powered by `llama.cpp` using GGUF models.
+/// An LLM backend powered by `llama.cpp` (`llama-cpp-2`) using GGUF models.
 #[derive(Clone)]
 pub struct LlamaBackend {
     model: Arc<LlamaModel>,
@@ -103,12 +71,11 @@ impl LlamaBackend {
         let path_buf = path.as_ref().to_path_buf();
         info!(path = %path_buf.display(), "Loading GGUF model weights");
 
-        let model =
-            LlamaModel::load_from_file(&path_buf, config.to_llama_params()).map_err(|err| {
-                LlamaError::LoadModel {
-                    path: path_buf.display().to_string(),
-                    reason: format!("{err:?}"),
-                }
+        let backend = global_llama_backend()?;
+        let model = LlamaModel::load_from_file(backend, &path_buf, &config.to_model_params())
+            .map_err(|err| LlamaError::LoadModel {
+                path: path_buf.display().to_string(),
+                reason: format!("{err:?}"),
             })?;
 
         let metadata = match read_gguf_metadata(&path_buf) {
@@ -152,125 +119,11 @@ impl LlamaBackend {
     }
 }
 
-/// Builds a `StandardSampler` in standard llama.cpp stage order from `CompletionOptions`.
-pub(crate) fn build_sampler(options: &CompletionOptions) -> Result<StandardSampler, LlamaError> {
-    let mut stages = Vec::with_capacity(6);
-
-    if let Some(ref grammar_src) = options.grammar {
-        if !grammar_src.is_empty() {
-            let grammar =
-                LlamaGrammar::from_str(grammar_src).map_err(|err| LlamaError::Completion {
-                    reason: format!("invalid GBNF grammar: {err}"),
-                })?;
-            stages.push(SamplerStage::from_grammar(grammar, None));
-        }
-    }
-
-    stages.push(SamplerStage::RepetitionPenalty {
-        repetition_penalty: options.repeat_penalty.unwrap_or(1.1),
-        frequency_penalty: options.frequency_penalty.unwrap_or(0.0),
-        presence_penalty: options.presence_penalty.unwrap_or(0.0),
-        last_n: 64,
-    });
-    stages.push(SamplerStage::TopK(options.top_k.unwrap_or(40)));
-    stages.push(SamplerStage::TopP(options.top_p.unwrap_or(0.95)));
-    stages.push(SamplerStage::MinP(options.min_p.unwrap_or(0.05)));
-    stages.push(SamplerStage::Temperature(
-        options.temperature.unwrap_or(0.8),
-    ));
-
-    Ok(StandardSampler::new_softmax(stages, 1))
-}
-
 /// Returns true if `prompt` begins with a known chat-template start marker.
 pub(crate) fn is_full_chat_prompt(prompt: &str) -> bool {
     FULL_CHAT_PROMPT_PREFIXES
         .iter()
         .any(|prefix| prompt.starts_with(prefix))
-}
-
-/// Combines default EOS stops with caller-supplied custom stop sequences.
-pub(crate) fn collect_stop_sequences(custom: &[String]) -> Vec<String> {
-    let mut stops: Vec<String> = DEFAULT_STOP_SEQUENCES
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    for s in custom {
-        if !s.is_empty() && !stops.iter().any(|existing| existing == s) {
-            stops.push(s.clone());
-        }
-    }
-    stops
-}
-
-/// Checks `output` against `stops`, handling matches split across multiple token pieces.
-pub(crate) fn check_stop_buffer(output: &str, stops: &[String]) -> StopCheck {
-    let mut earliest_match: Option<usize> = None;
-    for stop in stops {
-        if stop.is_empty() {
-            continue;
-        }
-        if let Some(pos) = output.find(stop.as_str()) {
-            earliest_match = Some(match earliest_match {
-                Some(prev) => prev.min(pos),
-                None => pos,
-            });
-        }
-    }
-
-    if let Some(pos) = earliest_match {
-        return StopCheck::Matched(pos);
-    }
-
-    let mut max_pending_prefix = 0usize;
-    for stop in stops {
-        if stop.is_empty() {
-            continue;
-        }
-        for (idx, _) in stop.char_indices().skip(1) {
-            if output.ends_with(&stop[..idx]) && idx > max_pending_prefix {
-                max_pending_prefix = idx;
-            }
-        }
-    }
-
-    StopCheck::Continue {
-        safe_end: output.len().saturating_sub(max_pending_prefix),
-    }
-}
-
-/// Trims a complete string at the earliest occurrence of any stop sequence.
-pub(crate) fn trim_at_stop<'a>(text: &'a str, stops: &[String]) -> &'a str {
-    match check_stop_buffer(text, stops) {
-        StopCheck::Matched(pos) => &text[..pos],
-        StopCheck::Continue { .. } => text,
-    }
-}
-
-fn resolve_session_handle(
-    model: &Arc<LlamaModel>,
-    session: &Session,
-    config: &LlamaConfig,
-    seed: Option<u32>,
-) -> Result<Arc<LlamaBackendSession>, kestrel_core::Error> {
-    match session.backend_handle.as_ref() {
-        Some(handle) => match handle.clone().downcast::<LlamaBackendSession>() {
-            Ok(existing) => Ok(existing),
-            Err(_) => {
-                let new_sess =
-                    create_restored_session(model, session, config.to_session_params(seed))?;
-                Ok(Arc::new(LlamaBackendSession(std::sync::Mutex::new(
-                    new_sess,
-                ))))
-            }
-        },
-        None => {
-            let new_sess = create_restored_session(model, session, config.to_session_params(seed))?;
-            Ok(Arc::new(LlamaBackendSession(std::sync::Mutex::new(
-                new_sess,
-            ))))
-        }
-    }
 }
 
 fn classify_prompt(session: &Session, prompt: &str) -> PromptMode {
@@ -282,31 +135,62 @@ fn classify_prompt(session: &Session, prompt: &str) -> PromptMode {
     }
 }
 
-fn generate_with_stops(
-    session: &mut LlamaSession,
+fn resolve_session_handle(
+    model: &Arc<LlamaModel>,
+    session: &Session,
+    config: &LlamaConfig,
+) -> Result<Arc<LlamaBackendSession>, kestrel_core::Error> {
+    match session.backend_handle.as_ref() {
+        Some(handle) => match handle.clone().downcast::<LlamaBackendSession>() {
+            Ok(existing) => Ok(existing),
+            Err(_) => {
+                let owned = create_restored_context(Arc::clone(model), config, session, 1)?;
+                Ok(Arc::new(LlamaBackendSession(std::sync::Mutex::new(owned))))
+            }
+        },
+        None => {
+            let owned = create_restored_context(Arc::clone(model), config, session, 1)?;
+            Ok(Arc::new(LlamaBackendSession(std::sync::Mutex::new(owned))))
+        }
+    }
+}
+
+fn generate_from_context(
+    model: &LlamaModel,
+    owned: &mut OwnedLlamaContext,
+    initial_tokens: Vec<LlamaToken>,
     options: &CompletionOptions,
     token_tx: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
-) -> Result<String, LlamaError> {
-    let sampler = build_sampler(options)?;
+) -> Result<(String, usize, Vec<LlamaToken>), LlamaError> {
+    let mut sampler = build_sampler(model, options)?;
     let stops = collect_stop_sequences(&options.stop);
+    let vocab = model.vocab();
 
-    let completions = session
-        .start_completing_with(sampler, options.max_tokens)
-        .map_err(|err| LlamaError::Completion {
-            reason: format!("{err:?}"),
-        })?
-        .into_strings();
-
+    let mut tokens = initial_tokens;
+    let start_pos = tokens.len() as i32;
+    let mut raw_bytes = Vec::new();
     let mut output = String::new();
     let mut emitted_len = 0usize;
+    let mut generated = 0usize;
     let mut stopped = false;
 
-    for piece in completions {
+    for pos in (start_pos..).take(options.max_tokens) {
         if token_tx.is_some_and(|tx| tx.is_closed()) {
             break;
         }
 
-        output.push_str(&piece);
+        let tok = sampler.sample(owned.context(), -1);
+        sampler.accept(tok);
+
+        if vocab.is_eog(tok) {
+            break;
+        }
+
+        tokens.push(tok);
+        generated += 1;
+
+        vocab.token_to_piece_into(tok, &mut raw_bytes, true, None);
+        output = String::from_utf8_lossy(&raw_bytes).into_owned();
 
         match check_stop_buffer(&output, &stops) {
             StopCheck::Matched(stop_pos) => {
@@ -328,6 +212,19 @@ fn generate_with_stops(
                 }
             }
         }
+
+        let mut batch = LlamaBatch::new(1, 1);
+        batch
+            .add(tok, pos, &[0], true)
+            .map_err(|err| LlamaError::Completion {
+                reason: format!("failed to add token to decode batch: {err:?}"),
+            })?;
+        owned
+            .context_mut()
+            .decode(&mut batch)
+            .map_err(|err| LlamaError::Completion {
+                reason: format!("token decode failed: {err:?}"),
+            })?;
     }
 
     if !stopped {
@@ -338,7 +235,7 @@ fn generate_with_stops(
         }
     }
 
-    Ok(output)
+    Ok((output, generated, tokens))
 }
 
 fn run_session_inference(
@@ -350,60 +247,89 @@ fn run_session_inference(
         reason: "failed to acquire session mutex".to_string(),
     })?;
 
-    let prefill_tokens = match input.mode {
+    let vocab = model.vocab();
+    let n_batch = (guard.context().n_batch() as usize).max(1);
+
+    let (prefill_tokens, prompt_tokens) = match input.mode {
         PromptMode::FullReplace => {
-            let prompt_tokens = model
-                .tokenize_bytes(&input.prompt, true, true)
-                .map_err(|err| LlamaError::Tokenization {
-                    reason: format!("{err:?}"),
-                })?;
+            let prompt_tokens = vocab.tokenize(input.prompt.as_bytes(), true, true);
+            let existing = guard.tokens();
+            let shared_prefix = shared_prefix_len(existing, &prompt_tokens);
 
-            let existing = guard.context();
-            let shared_prefix = existing
-                .iter()
-                .zip(prompt_tokens.iter())
-                .position(|(a, b)| a != b)
-                .unwrap_or(existing.len().min(prompt_tokens.len()));
-
-            guard.set_context_to_tokens(&prompt_tokens).map_err(|err| {
-                LlamaError::ContextAdvance {
-                    reason: format!("{err:?}"),
-                }
-            })?;
-
-            prompt_tokens.len().saturating_sub(shared_prefix)
-        }
-        PromptMode::Delta => {
-            let delta_tokens = model
-                .tokenize_bytes(&input.prompt, false, true)
-                .map_err(|err| LlamaError::Tokenization {
-                    reason: format!("{err:?}"),
-                })?;
-
-            if !delta_tokens.is_empty() {
+            if shared_prefix < existing.len() {
                 guard
-                    .advance_context_with_tokens(&delta_tokens)
+                    .context_mut()
+                    .clear_kv_cache_seq(Some(0), Some(shared_prefix as u32), None)
                     .map_err(|err| LlamaError::ContextAdvance {
-                        reason: format!("{err:?}"),
+                        reason: format!("failed to truncate seq 0 KV cache: {err:?}"),
                     })?;
             }
 
-            delta_tokens.len()
+            let mut decode_start = shared_prefix;
+            if decode_start == prompt_tokens.len() && !prompt_tokens.is_empty() {
+                // Ensure the final prompt token is evaluated with logits = true.
+                decode_start = prompt_tokens.len() - 1;
+                guard
+                    .context_mut()
+                    .clear_kv_cache_seq(Some(0), Some(decode_start as u32), None)
+                    .map_err(|err| LlamaError::ContextAdvance {
+                        reason: format!("failed to rewind last prompt token: {err:?}"),
+                    })?;
+            }
+
+            let delta = &prompt_tokens[decode_start..];
+            decode_tokens_in_batches(
+                guard.context_mut(),
+                0,
+                delta,
+                decode_start as i32,
+                n_batch,
+                true,
+            )?;
+
+            (delta.len(), prompt_tokens)
+        }
+        PromptMode::Delta => {
+            let delta_tokens = vocab.tokenize(input.prompt.as_bytes(), false, true);
+            let start_pos = guard.tokens().len();
+            let mut combined = guard.tokens().to_vec();
+            combined.extend_from_slice(&delta_tokens);
+
+            let decode_len = if !delta_tokens.is_empty() {
+                decode_tokens_in_batches(
+                    guard.context_mut(),
+                    0,
+                    &delta_tokens,
+                    start_pos as i32,
+                    n_batch,
+                    true,
+                )?;
+                delta_tokens.len()
+            } else {
+                0
+            };
+
+            (decode_len, combined)
         }
     };
 
-    let context_size_before = guard.context_size();
-    let output = generate_with_stops(&mut guard, &input.options, token_tx)?;
-    let context_size_after = guard.context_size();
-    let generated_tokens = context_size_after.saturating_sub(context_size_before);
-    let all_tokens: Vec<u32> = guard.context().into_iter().map(|t| t.0 as u32).collect();
-    let kv_size = guard.memory_size();
+    let (output, generated_tokens, all_tokens) =
+        generate_from_context(model, &mut guard, prompt_tokens, &input.options, token_tx)?;
+
+    guard.set_tokens(all_tokens.clone());
+
+    let kv_bytes = guard.export_seq_kv_bytes(0)?;
+    let kv_size = kv_bytes.len().max(guard.memory_size());
+    let all_tokens_i32: Vec<i32> = all_tokens.iter().map(|t| t.0).collect();
+    let all_tokens_u32: Vec<u32> = all_tokens_i32.iter().map(|&t| t as u32).collect();
+    let kv_snapshot = encode_kv_snapshot(&all_tokens_i32, &kv_bytes);
 
     Ok(SessionTaskOutput {
         output,
         prefill_tokens,
         generated_tokens,
-        all_tokens,
+        all_tokens: all_tokens_u32,
+        kv_snapshot,
         kv_size,
     })
 }
@@ -425,11 +351,7 @@ fn apply_completion_to_session(
         }
     }
     session.tokens = out.all_tokens;
-    session.kv_state = session
-        .tokens
-        .iter()
-        .flat_map(|&t| t.to_le_bytes())
-        .collect();
+    session.kv_state = out.kv_snapshot;
     session.record_access(session.tokens.len(), out.kv_size);
     session.backend_handle = Some(handle as Arc<dyn Any + Send + Sync>);
 
@@ -450,7 +372,7 @@ impl Backend for LlamaBackend {
         let model = Arc::clone(&self.model);
         let prompt = prompt.to_string();
         let options = options.clone();
-        let session_params = self.config.to_session_params(options.seed);
+        let ctx_params = self.config.to_context_params(1, false);
 
         debug!(
             prompt_len = prompt.len(),
@@ -459,19 +381,15 @@ impl Backend for LlamaBackend {
         );
 
         let result = tokio::task::spawn_blocking(move || -> Result<String, LlamaError> {
-            let mut session = model.create_session(session_params).map_err(|err| {
-                LlamaError::SessionCreation {
-                    reason: format!("{err:?}"),
-                }
-            })?;
+            let mut owned = OwnedLlamaContext::new(Arc::clone(&model), ctx_params)?;
+            let prompt_tokens = model.vocab().tokenize(prompt.as_bytes(), true, true);
+            let n_batch = (owned.context().n_batch() as usize).max(1);
 
-            session
-                .advance_context(&prompt)
-                .map_err(|err| LlamaError::ContextAdvance {
-                    reason: format!("{err:?}"),
-                })?;
+            decode_tokens_in_batches(owned.context_mut(), 0, &prompt_tokens, 0, n_batch, true)?;
 
-            generate_with_stops(&mut session, &options, None)
+            let (output, _, _) =
+                generate_from_context(model.as_ref(), &mut owned, prompt_tokens, &options, None)?;
+            Ok(output)
         })
         .await
         .map_err(|err| LlamaError::TaskJoin {
@@ -495,61 +413,25 @@ impl Backend for LlamaBackend {
         &self,
         items: &mut [BatchItem<'_>],
     ) -> Result<Vec<CompletionResult>, kestrel_core::Error> {
-        if items.is_empty() {
-            return Ok(Vec::new());
+        match items.len() {
+            0 => Ok(Vec::new()),
+            1 => {
+                let item = &mut items[0];
+                let res = self
+                    .execute_session_completion(item.session, item.prompt, item.options, None)
+                    .await?;
+                Ok(vec![res])
+            }
+            _ => {
+                execute_batch_completion(
+                    Arc::clone(&self.model),
+                    &self.config,
+                    items,
+                    classify_prompt,
+                )
+                .await
+            }
         }
-
-        let model = Arc::clone(&self.model);
-        let mut task_inputs = Vec::with_capacity(items.len());
-        let mut meta = Vec::with_capacity(items.len());
-
-        for item in items.iter() {
-            let handle =
-                resolve_session_handle(&model, item.session, &self.config, item.options.seed)?;
-            let mode = classify_prompt(item.session, item.prompt);
-            let prev_context = item.session.context_text.clone();
-            let prompt = item.prompt.to_string();
-
-            task_inputs.push(SessionTaskInput {
-                handle: Arc::clone(&handle),
-                prompt: prompt.clone(),
-                mode,
-                options: item.options.clone(),
-            });
-            meta.push((handle, mode, prev_context, prompt));
-        }
-
-        let model_task = Arc::clone(&self.model);
-        let outputs =
-            tokio::task::spawn_blocking(move || -> Result<Vec<SessionTaskOutput>, LlamaError> {
-                let mut res = Vec::with_capacity(task_inputs.len());
-                for input in task_inputs {
-                    let out = run_session_inference(&model_task, input, None)?;
-                    res.push(out);
-                }
-                Ok(res)
-            })
-            .await
-            .map_err(|err| LlamaError::TaskJoin {
-                reason: err.to_string(),
-            })??;
-
-        let mut results = Vec::with_capacity(items.len());
-        for (item, (out, (handle, mode, prev_context, prompt))) in
-            items.iter_mut().zip(outputs.into_iter().zip(meta))
-        {
-            let cr = apply_completion_to_session(
-                item.session,
-                handle,
-                &prompt,
-                mode,
-                &prev_context,
-                out,
-            );
-            results.push(cr);
-        }
-
-        Ok(results)
     }
 
     async fn complete_session_stream(
@@ -566,28 +448,46 @@ impl Backend for LlamaBackend {
     async fn embed(&self, input: &str) -> Result<EmbeddingResult, kestrel_core::Error> {
         let model = Arc::clone(&self.model);
         let text = input.to_string();
-        let result = tokio::task::spawn_blocking(move || -> Result<EmbeddingResult, LlamaError> {
-            let prompt_tokens = model
-                .tokenize_bytes(&text, true, false)
-                .map_err(|err| LlamaError::Tokenization {
-                    reason: format!("{err:?}"),
-                })?
-                .len();
+        let ctx_params = self.config.to_context_params(1, true);
 
-            let embeddings = model
-                .embeddings(&[text.as_bytes()], EmbeddingsParams::default())
+        let result = tokio::task::spawn_blocking(move || -> Result<EmbeddingResult, LlamaError> {
+            let tokens = model.vocab().tokenize(text.as_bytes(), true, true);
+            let prompt_tokens = tokens.len();
+            if tokens.is_empty() {
+                return Err(LlamaError::Completion {
+                    reason: "cannot compute embedding for empty token sequence".to_string(),
+                });
+            }
+
+            let mut owned = OwnedLlamaContext::new(Arc::clone(&model), ctx_params)?;
+            let mut batch = LlamaBatch::new(tokens.len(), 1);
+            for (pos, &tok) in tokens.iter().enumerate() {
+                batch.add(tok, pos as i32, &[0], true).map_err(|err| {
+                    LlamaError::ContextAdvance {
+                        reason: format!("failed to add embedding token to batch: {err:?}"),
+                    }
+                })?;
+            }
+
+            owned
+                .context_mut()
+                .decode(&mut batch)
                 .map_err(|err| LlamaError::Completion {
-                    reason: format!("embedding inference failed: {err:?}"),
+                    reason: format!("embedding decode failed: {err:?}"),
                 })?;
 
-            let mut embedding =
-                embeddings
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| LlamaError::Completion {
-                        reason: "embedding inference returned no vectors".to_string(),
-                    })?;
+            let raw = match owned.context().embeddings_seq_ith(0) {
+                Ok(emb) => emb.to_vec(),
+                Err(_) => owned
+                    .context()
+                    .embeddings_ith((tokens.len() - 1) as i32)
+                    .map_err(|err| LlamaError::Completion {
+                        reason: format!("failed to extract embeddings: {err:?}"),
+                    })?
+                    .to_vec(),
+            };
 
+            let mut embedding = raw;
             let norm: f32 = embedding.iter().map(|v| v * v).sum::<f32>().sqrt();
             if norm > 0.0 {
                 for v in embedding.iter_mut() {
@@ -618,7 +518,7 @@ impl LlamaBackend {
         token_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     ) -> Result<CompletionResult, kestrel_core::Error> {
         let model = Arc::clone(&self.model);
-        let handle = resolve_session_handle(&model, session, &self.config, options.seed)?;
+        let handle = resolve_session_handle(&model, session, &self.config)?;
         let mode = classify_prompt(session, prompt);
         let prev_context = session.context_text.clone();
         let prompt_str = prompt.to_string();
@@ -648,73 +548,6 @@ impl LlamaBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_build_sampler_defaults_and_custom_params() {
-        let default_opts = CompletionOptions::default();
-        assert!(build_sampler(&default_opts).is_ok());
-
-        let custom_opts = CompletionOptions::default()
-            .with_temperature(0.7)
-            .with_top_p(0.9)
-            .with_top_k(20)
-            .with_min_p(0.08)
-            .with_repeat_penalty(1.15)
-            .with_frequency_penalty(0.2)
-            .with_presence_penalty(0.3);
-        assert!(build_sampler(&custom_opts).is_ok());
-
-        let greedy_opts = CompletionOptions::default().with_temperature(0.0);
-        assert!(build_sampler(&greedy_opts).is_ok());
-    }
-
-    #[test]
-    fn test_build_sampler_with_valid_and_invalid_grammar() {
-        let valid_gbnf = r#"root ::= "{" "\"ok\"" ":" "true" "}""#;
-        let valid_opts = CompletionOptions::default()
-            .with_temperature(0.0)
-            .with_grammar(valid_gbnf);
-        assert!(build_sampler(&valid_opts).is_ok());
-
-        let invalid_opts = CompletionOptions::default().with_grammar("root ::= [unclosed-bracket");
-        let err = build_sampler(&invalid_opts).unwrap_err();
-        assert!(err.to_string().contains("invalid GBNF grammar"));
-    }
-
-    #[test]
-    fn test_stop_sequence_matching_single_and_split_tokens() {
-        let stops = collect_stop_sequences(&["END_TURN".to_string()]);
-
-        // Full match in a single piece.
-        assert_eq!(
-            check_stop_buffer("hello world<|im_end|>ignored", &stops),
-            StopCheck::Matched(11)
-        );
-        assert_eq!(trim_at_stop("abcEND_TURNxyz", &stops), "abc");
-
-        // Split across token pieces: buffer holds back the matching prefix.
-        let mut buf = String::new();
-        buf.push_str("hello ");
-        assert_eq!(
-            check_stop_buffer(&buf, &stops),
-            StopCheck::Continue { safe_end: 6 }
-        );
-
-        buf.push_str("<|im_");
-        assert_eq!(
-            check_stop_buffer(&buf, &stops),
-            StopCheck::Continue { safe_end: 6 }
-        );
-
-        buf.push_str("end|>");
-        assert_eq!(check_stop_buffer(&buf, &stops), StopCheck::Matched(6));
-
-        // Partial prefix of custom stop sequence.
-        assert_eq!(
-            check_stop_buffer("done END_", &stops),
-            StopCheck::Continue { safe_end: 5 }
-        );
-    }
 
     #[test]
     fn test_is_full_chat_prompt() {
