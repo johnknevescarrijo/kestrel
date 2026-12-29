@@ -77,17 +77,38 @@ impl ToolRuntime {
         let mut current_prompt = prompt.to_string();
         let mut last_error_reason = String::new();
 
+        let effective_options = if options.grammar.is_none() && require_tool && !tools.is_empty() {
+            match crate::gbnf::tools_to_gbnf(tools) {
+                Ok(grammar) => {
+                    let mut opts = options.clone();
+                    opts.grammar = Some(grammar);
+                    opts
+                }
+                Err(err) => {
+                    warn!(
+                        session = %session_id,
+                        error = %err,
+                        "Failed to compile GBNF grammar for tools; continuing with prompt-guided retry"
+                    );
+                    options.clone()
+                }
+            }
+        } else {
+            options.clone()
+        };
+
         while attempts < max_attempts {
             attempts += 1;
             debug!(
                 session = %session_id,
                 attempt = attempts,
                 max_attempts = max_attempts,
+                grammar_constrained = effective_options.grammar.is_some(),
                 "Running completion attempt for tools"
             );
 
             let res = manager
-                .complete_with_model(session_id, model, &current_prompt, options)
+                .complete_with_model(session_id, model, &current_prompt, &effective_options)
                 .await
                 .map_err(ToolError::Core)?;
 
@@ -223,17 +244,38 @@ impl ToolRuntime {
         let mut current_prompt = prompt.to_string();
         let mut last_error_reason = String::new();
 
+        let effective_options = if options.grammar.is_none() {
+            match crate::gbnf::structured_mode_to_gbnf(mode) {
+                Ok(grammar) => {
+                    let mut opts = options.clone();
+                    opts.grammar = Some(grammar);
+                    opts
+                }
+                Err(err) => {
+                    warn!(
+                        session = %session_id,
+                        error = %err,
+                        "Failed to compile GBNF grammar for structured output; continuing with prompt-guided retry"
+                    );
+                    options.clone()
+                }
+            }
+        } else {
+            options.clone()
+        };
+
         while attempts < max_attempts {
             attempts += 1;
             debug!(
                 session = %session_id,
                 attempt = attempts,
                 max_attempts = max_attempts,
+                grammar_constrained = effective_options.grammar.is_some(),
                 "Running completion attempt for structured output"
             );
 
             let res = manager
-                .complete_with_model(session_id, model, &current_prompt, options)
+                .complete_with_model(session_id, model, &current_prompt, &effective_options)
                 .await
                 .map_err(ToolError::Core)?;
 
