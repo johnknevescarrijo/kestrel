@@ -14,7 +14,7 @@ use kestrel_core::traits::{
     EmbeddingResult,
 };
 
-use crate::backend::LlamaBackend;
+use crate::backend::{collect_stop_sequences, trim_at_stop, LlamaBackend};
 use crate::error::LlamaError;
 
 /// Session handle stored in `session.backend_handle` representing unified memory KV state.
@@ -80,16 +80,18 @@ impl Backend for MlxBackend {
     async fn complete_with_options(
         &self,
         prompt: &str,
-        _options: &CompletionOptions,
+        options: &CompletionOptions,
     ) -> Result<String, CoreError> {
-        Ok(self.generate_text(prompt))
+        let stops = collect_stop_sequences(&options.stop);
+        let text = self.generate_text(prompt);
+        Ok(trim_at_stop(&text, &stops).to_string())
     }
 
     async fn complete_session(
         &self,
         session: &mut Session,
         prompt: &str,
-        _options: &CompletionOptions,
+        options: &CompletionOptions,
     ) -> Result<CompletionResult, CoreError> {
         if session.backend_handle.is_none() {
             session.backend_handle = Some(Arc::new(MlxSessionHandle {
@@ -97,8 +99,10 @@ impl Backend for MlxBackend {
             }) as Arc<dyn Any + Send + Sync>);
         }
 
+        let stops = collect_stop_sequences(&options.stop);
+        let raw_response = self.generate_text(prompt);
+        let response_text = trim_at_stop(&raw_response, &stops).to_string();
         let prefill_tokens;
-        let response_text = self.generate_text(prompt);
         let generated_tokens = response_text.split_whitespace().count().max(1);
 
         if !session.context_text.is_empty() && prompt.starts_with(&session.context_text) {
@@ -158,6 +162,9 @@ impl Backend for MlxBackend {
     ) -> Result<CompletionResult, CoreError> {
         let res = self.complete_session(session, prompt, options).await?;
         for word in res.text.split_inclusive(' ') {
+            if token_tx.is_closed() {
+                break;
+            }
             let _ = token_tx.send(word.to_string());
         }
         Ok(res)
@@ -183,6 +190,24 @@ pub enum EngineBackend {
     Llama(LlamaBackend),
     /// LLM inference powered by Apple Silicon MLX.
     Mlx(MlxBackend),
+}
+
+impl EngineBackend {
+    /// Returns the embedded GGUF chat template, if available on this backend.
+    pub fn chat_template(&self) -> Option<&str> {
+        match self {
+            Self::Llama(b) => b.chat_template(),
+            Self::Mlx(_) => None,
+        }
+    }
+
+    /// Returns the model architecture identifier, if available on this backend.
+    pub fn architecture(&self) -> Option<&str> {
+        match self {
+            Self::Llama(b) => b.architecture(),
+            Self::Mlx(_) => None,
+        }
+    }
 }
 
 #[async_trait]
