@@ -192,7 +192,10 @@ mod tests {
     #[tokio::test]
     async fn test_mock_backend_custom_options() {
         let mock = MockBackend::new("custom options response");
-        let options = CompletionOptions { max_tokens: 64 };
+        let options = CompletionOptions {
+            max_tokens: 64,
+            ..Default::default()
+        };
         let result = mock
             .complete_with_options("test prompt", &options)
             .await
