@@ -503,6 +503,12 @@ Options:
       --hot-capacity <N>         Maximum number of concurrent sessions resident in VRAM [default: 16]
       --hot-budget-mb <MB>       Override Hot memory budget in MB
       --warm-budget-mb <MB>      Override Warm memory budget in MB
+      --ctx-size <N>             Context window size in tokens (`n_ctx`)
+      --gpu-layers <N>           Number of transformer layers to offload to GPU VRAM (`n_gpu_layers`)
+      --threads <N>              Number of CPU threads for generation and batch evaluation
+      --cache-type-k <TYPE>      Quantization format for the K cache (e.g. f32, f16, q8_0, q4_0)
+      --cache-type-v <TYPE>      Quantization format for the V cache (e.g. f32, f16, q8_0, q4_0)
+      --flash-attn <auto|on|off> Flash Attention policy (`auto`, `on`, or `off`)
 ```
 
 ---

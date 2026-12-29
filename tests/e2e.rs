@@ -9,11 +9,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use kestrel_core::session::SessionId;
+use kestrel_core::session::{Session, SessionId};
 use kestrel_core::store::FileSessionStore;
-use kestrel_core::traits::{Backend, CompletionOptions, SessionStore};
+use kestrel_core::traits::{Backend, BatchItem, CompletionOptions, SessionStore};
 use kestrel_core::SessionManager;
-use kestrel_llama::LlamaBackend;
+use kestrel_llama::{FlashAttentionPolicy, LlamaBackend, LlamaConfig};
 use kestrel_tools::{format_tools_prompt, ToolDefinition, ToolError, ToolRuntime};
 use serde_json::json;
 use tempfile::tempdir;
@@ -208,4 +208,75 @@ async fn test_qwen_e2e_tool_calling() {
         }
         Err(other) => panic!("Unexpected error from ToolRuntime: {other:?}"),
     }
+}
+
+#[tokio::test]
+#[ignore = "requires downloaded model weights at ./models/qwen2.5-0.5b-q4.gguf"]
+async fn test_qwen_e2e_kkv2_snapshot_and_continuous_batching() {
+    let model_path = resolve_model_path();
+    let config = LlamaConfig {
+        flash_attention: Some(FlashAttentionPolicy::Auto),
+        ..Default::default()
+    };
+    let backend =
+        LlamaBackend::load_from_file_with_config(&model_path, config).unwrap_or_else(|err| {
+            panic!(
+                "Failed to load Qwen2.5-0.5B model with flash_attention=auto from {}: {err}",
+                model_path.display()
+            )
+        });
+
+    let options = CompletionOptions::default().with_max_tokens(16);
+
+    // 1. Single-session completion populates KKV2 snapshot
+    let mut single_session = Session::new(SessionId::from("e2e-kkv2-single"), "qwen2.5-0.5b");
+    let single_res = backend
+        .complete_session(
+            &mut single_session,
+            "User: Say hi in three words.\nAssistant:",
+            &options,
+        )
+        .await
+        .expect("single session completion failed");
+    assert!(
+        !single_res.text.trim().is_empty(),
+        "single session output should not be empty"
+    );
+    assert!(
+        single_session.kv_state.starts_with(b"KKV2"),
+        "expected single session kv_state to start with b\"KKV2\", got {} bytes",
+        single_session.kv_state.len()
+    );
+
+    // 2. Continuous batching across 2 distinct sessions populates KKV2 snapshots for both
+    let mut batch_sess_a = Session::new(SessionId::from("e2e-kkv2-batch-a"), "qwen2.5-0.5b");
+    let mut batch_sess_b = Session::new(SessionId::from("e2e-kkv2-batch-b"), "qwen2.5-0.5b");
+    let mut items = vec![
+        BatchItem {
+            session: &mut batch_sess_a,
+            prompt: "User: Name one primary color.\nAssistant:",
+            options: &options,
+        },
+        BatchItem {
+            session: &mut batch_sess_b,
+            prompt: "User: Name one planet.\nAssistant:",
+            options: &options,
+        },
+    ];
+
+    let batch_results = backend
+        .complete_batch(&mut items)
+        .await
+        .expect("complete_batch failed");
+    assert_eq!(batch_results.len(), 2);
+    assert!(!batch_results[0].text.trim().is_empty());
+    assert!(!batch_results[1].text.trim().is_empty());
+    assert!(
+        batch_sess_a.kv_state.starts_with(b"KKV2"),
+        "expected batch session A kv_state to start with b\"KKV2\""
+    );
+    assert!(
+        batch_sess_b.kv_state.starts_with(b"KKV2"),
+        "expected batch session B kv_state to start with b\"KKV2\""
+    );
 }
