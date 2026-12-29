@@ -303,15 +303,14 @@ fn run_continuous_batch(
             if !state.active || state.batch_idx < 0 {
                 continue;
             }
+            // `LlamaSampler::sample` calls `llama_sampler_accept` internally.
             let tok = state.sampler.sample(owned.context(), state.batch_idx);
-            state.sampler.accept(tok);
 
             if vocab.is_eog(tok) {
                 state.active = false;
                 continue;
             }
 
-            state.tokens.push(tok);
             state.generated += 1;
 
             vocab.token_to_piece_into(tok, &mut state.raw_bytes, true, None);
@@ -356,6 +355,10 @@ fn run_continuous_batch(
             .map_err(|err| LlamaError::Completion {
                 reason: format!("continuous batch decode failed: {err:?}"),
             })?;
+
+        for &(item_idx, tok) in &next_step_tokens {
+            seq_states[item_idx].tokens.push(tok);
+        }
     }
 
     // 4. Export per-sequence binary KKV2 snapshots.

@@ -167,6 +167,9 @@ fn generate_from_context(
     let vocab = model.vocab();
 
     let mut tokens = initial_tokens;
+    if tokens.is_empty() || options.max_tokens == 0 {
+        return Ok((String::new(), 0, tokens));
+    }
     let start_pos = tokens.len() as i32;
     let mut raw_bytes = Vec::new();
     let mut output = String::new();
@@ -179,14 +182,13 @@ fn generate_from_context(
             break;
         }
 
+        // `LlamaSampler::sample` calls `llama_sampler_accept` internally.
         let tok = sampler.sample(owned.context(), -1);
-        sampler.accept(tok);
 
         if vocab.is_eog(tok) {
             break;
         }
 
-        tokens.push(tok);
         generated += 1;
 
         vocab.token_to_piece_into(tok, &mut raw_bytes, true, None);
@@ -225,6 +227,7 @@ fn generate_from_context(
             .map_err(|err| LlamaError::Completion {
                 reason: format!("token decode failed: {err:?}"),
             })?;
+        tokens.push(tok);
     }
 
     if !stopped {
