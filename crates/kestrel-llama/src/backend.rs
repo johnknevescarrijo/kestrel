@@ -62,6 +62,15 @@ struct SessionTaskOutput {
     kv_size: usize,
 }
 
+/// Validates that a GBNF grammar string parses cleanly with `llama.cpp`.
+pub fn validate_gbnf_grammar(grammar: &str) -> Result<(), LlamaError> {
+    LlamaGrammar::from_str(grammar)
+        .map(|_| ())
+        .map_err(|err| LlamaError::Completion {
+            reason: format!("invalid GBNF grammar: {err}"),
+        })
+}
+
 /// Result of checking a generated output buffer against stop sequences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StopCheck {

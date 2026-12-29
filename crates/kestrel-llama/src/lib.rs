@@ -5,7 +5,7 @@ pub mod gguf;
 pub mod mlx;
 pub mod restore;
 
-pub use backend::LlamaBackend;
+pub use backend::{validate_gbnf_grammar, LlamaBackend};
 pub use config::{KvCacheType, LlamaConfig};
 pub use error::LlamaError;
 pub use gguf::{read_gguf_metadata, GgufMetadata};
